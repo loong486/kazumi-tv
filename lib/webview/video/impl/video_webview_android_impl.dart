@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/network/proxy_utils.dart';
 import 'package:kazumi/services/logging/logger.dart';
@@ -12,14 +13,19 @@ import 'package:kazumi/utils/http_headers.dart';
 class VideoWebviewAndroidImpl
     extends VideoWebviewController<PlatformInAppWebViewController> {
   PlatformHeadlessInAppWebView? headlessWebView;
+  Completer<void>? _readyCompleter;
   bool hasInjectedScripts = false;
   bool shouldInjectIframeRedirect = false;
 
   @override
   Future<void> init() async {
     await _setupProxy();
+    if (webviewController == null) {
+      _readyCompleter ??= Completer<void>();
+    }
     headlessWebView ??= PlatformHeadlessInAppWebView(
       PlatformHeadlessInAppWebViewCreationParams(
+        initialSize: const Size(1280, 720),
         initialSettings: InAppWebViewSettings(
           userAgent: getRandomUA(),
           mediaPlaybackRequiresUserGesture: true,
@@ -34,6 +40,9 @@ class VideoWebviewAndroidImpl
         onWebViewCreated: (controller) {
           print('[WebView] Created');
           webviewController = controller;
+          if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+            _readyCompleter!.complete();
+          }
           initEventController.add(true);
         },
         onLoadStart: (controller, url) async {
@@ -42,9 +51,25 @@ class VideoWebviewAndroidImpl
         onLoadStop: (controller, url) {
           logEventController.add('loading completed: $url');
         },
+        onConsoleMessage: (controller, consoleMessage) {
+          logEventController.add(
+              'Console [${consoleMessage.messageLevel}]: ${consoleMessage.message}');
+        },
+        onReceivedError: (controller, request, error) {
+          logEventController
+              .add('Error: ${error.description} - ${request.url}');
+        },
       ),
     );
     await headlessWebView?.run();
+    if (webviewController == null && _readyCompleter != null) {
+      await _readyCompleter!.future.timeout(
+        const Duration(seconds: 8),
+        onTimeout: () {
+          throw StateError('Android WebView failed to initialize in time');
+        },
+      );
+    }
   }
 
   @override
@@ -120,7 +145,11 @@ class VideoWebviewAndroidImpl
               isVideoSourceLoaded = true;
               videoLoadingEventController.add(false);
               unloadPage();
-              notifyVideoSourceResolved(message);
+              notifySniffedSource(
+                message,
+                method: args.elementAtOrNull(1)?.toString(),
+                body: args.elementAtOrNull(2)?.toString(),
+              );
             }
           });
     }
@@ -172,6 +201,18 @@ class VideoWebviewAndroidImpl
       logEventController.add('Adding VideoBridgeDebug UserScripts');
       const String blobParserScript = """
         window.flutter_inappwebview.callHandler('LogBridge', 'BlobParser script loaded: ' + window.location.href);
+        const _fetchMethods = new WeakMap();
+        const _fetch = window.fetch;
+        if (_fetch) {
+            window.fetch = function (input, init) {
+                const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+                return _fetch.apply(window, arguments).then((response) => {
+                    _fetchMethods.set(response, method);
+                    return response;
+                });
+            };
+        }
+
         const _r_text = window.Response.prototype.text;
         window.Response.prototype.text = function () {
             return new Promise((resolve, reject) => {
@@ -179,7 +220,7 @@ class VideoWebviewAndroidImpl
                     resolve(text);
                     if (text.trim().startsWith("#EXTM3U")) {
                         window.flutter_inappwebview.callHandler('LogBridge', 'M3U8 source found: ' + this.url);
-                        window.flutter_inappwebview.callHandler('VideoBridgeDebug', this.url);
+                        window.flutter_inappwebview.callHandler('VideoBridgeDebug', this.url, _fetchMethods.get(this) || 'GET', text);
                     }
                 }).catch(reject);
             });
@@ -192,7 +233,7 @@ class VideoWebviewAndroidImpl
                     let content = this.responseText;
                     if (content.trim().startsWith("#EXTM3U")) {
                         window.flutter_inappwebview.callHandler('LogBridge', 'M3U8 source found: ' + args[1]);
-                        window.flutter_inappwebview.callHandler('VideoBridgeDebug', args[1]);
+                        window.flutter_inappwebview.callHandler('VideoBridgeDebug', args[1], args[0], content);
                     };
                 } catch {}
             });
@@ -224,7 +265,8 @@ class VideoWebviewAndroidImpl
         function processVideoElement(video) {
           window.flutter_inappwebview.callHandler('LogBridge', 'Scanning video element for source URL');
           let src = video.getAttribute('src');
-          if (src && src.trim() !== '' && !src.startsWith('blob:') && !src.includes('googleads')) {
+          if (src && src.includes('http') && !src.startsWith('blob:') && !src.includes('googleads')) {
+            src = video.src;
             _observer.disconnect();
             window.flutter_inappwebview.callHandler('LogBridge', 'VIDEO source found: ' + src);
             window.flutter_inappwebview.callHandler('VideoBridgeDebug', src);
@@ -233,7 +275,8 @@ class VideoWebviewAndroidImpl
           const sources = video.getElementsByTagName('source');
           for (let source of sources) {
             src = source.getAttribute('src');
-            if (src && src.trim() !== '' && !src.startsWith('blob:') && !src.includes('googleads')) {
+            if (src && src.includes('http') && !src.startsWith('blob:') && !src.includes('googleads')) {
+              src = source.src;
               _observer.disconnect();
               window.flutter_inappwebview.callHandler('LogBridge', 'VIDEO source found (source tag): ' + src);
               window.flutter_inappwebview.callHandler('VideoBridgeDebug', src);
@@ -276,8 +319,8 @@ class VideoWebviewAndroidImpl
 
   @override
   Future<void> unloadPage() async {
-    await webviewController!
-        .loadUrl(urlRequest: URLRequest(url: WebUri("about:blank")));
+    await webviewController
+        ?.loadUrl(urlRequest: URLRequest(url: WebUri("about:blank")));
   }
 
   @override
@@ -285,6 +328,7 @@ class VideoWebviewAndroidImpl
     await headlessWebView?.dispose();
     headlessWebView = null;
     webviewController = null;
+    _readyCompleter = null;
     disposeEventControllers();
   }
 
